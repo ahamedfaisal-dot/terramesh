@@ -1,5 +1,7 @@
 # TeraMesh dashboard
 
+The full story of the project is in [../README.md](../README.md). This page is the short reference.
+
 Live surface-subsidence monitor. Reads the LoRa receiver (`rx.ino`) over USB with pyserial.
 
 ## Run
@@ -21,13 +23,15 @@ Close the Arduino Serial Monitor first, because only one program can hold a COM 
 
 ## What the levels mean
 
-Each node records a 10 s baseline while still. Tilt is measured as the change from that baseline.
+Each node records a baseline of 20 reports while still. Tilt is measured as the change from that baseline.
 
 | Level | Default trigger (`config.json` → `limits`) |
 |---|---|
 | Watch | tilt moved 1°, or one vibration / noise / shock event |
 | Warning | tilt moved 2.5°, tilt rising 0.8°/min, vibration 30 % of the time, or node silent 15 s |
-| Critical | tilt moved 6°, or a warning-level tilt seen together with vibration |
+| Critical | tilt moved 6°, or a crack detector opens |
+
+Tilt seen together with vibration, shock or noise raises the level by one step.
 
 These limits are starting values. Set them from field data before anyone relies on them.
 
