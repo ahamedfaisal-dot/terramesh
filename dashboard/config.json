@@ -1,0 +1,32 @@
+{
+  "receiver": { "port": "COM13", "baud": 115200 },
+  "site": {
+    "name": "Panel A (example geometry)",
+    "width_m": 200,
+    "length_m": 120,
+    "depth_m": 90,
+    "panel": { "x0": 45, "x1": 170, "y0": 32, "y1": 92 },
+    "face_x": 122,
+    "gateway": { "x": 14, "y": 12 }
+  },
+  "nodes": {
+    "1": { "label": "N1", "x": 100, "y": 62 },
+    "2": { "label": "N2", "x": 62, "y": 40 },
+    "3": { "label": "N3", "x": 66, "y": 90 },
+    "4": { "label": "N4", "x": 130, "y": 92, "demo_via": 1 },
+    "5": { "label": "N5", "x": 138, "y": 44, "demo_via": 1 },
+    "6": { "label": "N6", "x": 180, "y": 68, "demo_via": 5 }
+  },
+  "limits": {
+    "tilt_watch_deg": 1.0,
+    "tilt_warning_deg": 2.5,
+    "tilt_critical_deg": 6.0,
+    "rate_warning_deg_per_min": 0.8,
+    "vibration_sustained_fraction": 0.3,
+    "shock_ms2": 1.5,
+    "temperature_max_c": 50,
+    "displacement_warning_mm": 5,
+    "stale_after_s": 4,
+    "lost_after_s": 15
+  }
+}

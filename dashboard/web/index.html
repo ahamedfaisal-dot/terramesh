@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TeraMesh · Surface subsidence monitor</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <header>
+    <div class="brand"><b>TERAMESH</b><span id="siteName">Surface subsidence monitor</span></div>
+    <div class="source">
+      <label for="port">Receiver</label>
+      <select id="port"></select>
+      <button id="connect">Connect</button>
+      <button id="refreshPorts" title="Scan for COM ports again">Rescan</button>
+    </div>
+    <div class="link"><i id="linkDot"></i><span id="linkText">Starting…</span></div>
+    <div class="tools">
+      <button id="sound" aria-pressed="false">Alarm sound: off</button>
+      <a class="btn" href="export.csv">Export CSV</a>
+      <time id="clock"></time>
+    </div>
+  </header>
+
+  <div id="demoBanner" hidden>DEMONSTRATION FEED — every value on this screen is simulated. Nothing is being recorded.</div>
+  <div id="alarm" hidden role="alert">
+    <b id="alarmLevel"></b><span id="alarmText"></span>
+    <button id="ackAll">Acknowledge</button>
+  </div>
+
+  <main>
+    <aside class="left">
+      <section>
+        <h2>Nodes <small id="nodeCount"></small></h2>
+        <table class="nodes">
+          <thead><tr><th>ID</th><th>State</th><th class="num">Δ tilt</th><th class="num">RSSI</th></tr></thead>
+          <tbody id="nodeRows"></tbody>
+        </table>
+        <p id="noNodes" class="hint">No packets yet. Choose the receiver's COM port and press Connect.</p>
+      </section>
+      <section class="grow">
+        <h2>Event log</h2>
+        <ol id="events"></ol>
+      </section>
+    </aside>
+
+    <section class="view">
+      <h2>
+        Panel block model
+        <span class="viewButtons">
+          <button data-view="iso">Oblique</button>
+          <button data-view="plan">Plan</button>
+          <button data-view="section">Section</button>
+          <button id="seamToggle" aria-pressed="true">Workings</button>
+        </span>
+      </h2>
+      <div class="stage">
+        <canvas id="scene" aria-label="3D model of the ground surface, sensor nodes and underground panel"></canvas>
+        <div id="tip" hidden></div>
+        <div class="key">
+          <span><i class="k k0"></i>Normal</span><span><i class="k k1"></i>Watch</span>
+          <span><i class="k k2"></i>Warning</span><span><i class="k k3"></i>Critical</span>
+        </div>
+      </div>
+      <div class="titleblock">
+        <div>Drag to rotate · Shift-drag to move · wheel to zoom</div>
+        <div>Sag and post lean are exaggerated from tilt, not surveyed depth</div>
+        <div>Positions and panel outline: config.json</div>
+      </div>
+    </section>
+
+    <aside class="right">
+      <section id="detail">
+        <h2><span id="dName">No node selected</span><button id="rezero" hidden>Re-zero</button></h2>
+        <div id="dBody" hidden>
+          <div id="dStatus"><b></b><span></span></div>
+          <ul id="dReasons"></ul>
+          <div class="pair">
+            <figure>
+              <canvas id="attitude" aria-label="3D attitude of the sensor enclosure"></canvas>
+              <figcaption>Enclosure attitude. Dashed = baseline.</figcaption>
+            </figure>
+            <dl>
+              <dt>Tilt change</dt><dd id="dTilt"></dd>
+              <dt>Rate</dt><dd id="dRate"></dd>
+              <dt>To critical</dt><dd id="dEta"></dd>
+              <dt>Lean from vertical</dt><dd id="dAbs"></dd>
+            </dl>
+          </div>
+          <div id="dModel">
+            <h3>Movement prediction</h3>
+            <p id="edgeVerdict"></p>
+            <p id="modelVerdict"></p>
+            <table><tbody id="modelBars"></tbody></table>
+          </div>
+          <table class="readings"><tbody id="readings"></tbody></table>
+        </div>
+      </section>
+    </aside>
+
+    <section class="recorder">
+      <h2>
+        Chart recorder <small id="stripReadout"></small>
+        <span class="viewButtons">
+          <button data-span="60">1 min</button>
+          <button data-span="180">3 min</button>
+          <button data-span="600">10 min</button>
+        </span>
+      </h2>
+      <canvas id="strips" aria-label="Time traces of tilt, vibration, sound, acceleration and signal strength"></canvas>
+    </section>
+  </main>
+
+  <script src="scene.js"></script>
+  <script src="strips.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

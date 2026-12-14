@@ -1,0 +1,231 @@
+
+#include <Arduino.h>
+#include <SPI.h>
+#include <LoRa.h>
+
+// ESP8266 NodeMCU pin configuration
+
+#define SS    D1
+#define RST   D0
+#define DIO0  D2
+
+// Must match ESP32 transmitter exactly
+
+struct __attribute__((packed)) Node1Telemetry {
+
+    int32_t node_id;
+    uint32_t timestamp_ms;
+
+    float temperature;
+    float humidity;
+    float pressure;
+    float altitude;
+
+    float ax;
+    float ay;
+    float az;
+
+    int32_t vibration;
+    int32_t sound;
+
+    float soil;
+
+    float latitude;
+    float longitude;
+
+    int32_t satellites;
+
+    float tilt_angle;
+    float acceleration_magnitude;
+
+    char classification[12];
+
+    int32_t tilt_anomaly;
+    int32_t vibration_anomaly;
+    int32_t sound_anomaly;
+    int32_t temperature_anomaly;
+    int32_t acceleration_anomaly;
+};
+
+static_assert(sizeof(Node1Telemetry) == 100,
+              "TX/RX structure mismatch!");
+
+// ======================================================
+// PRINT JSON
+// ======================================================
+
+void printJSON(const Node1Telemetry &d) {
+
+    Serial.print("{");
+
+    Serial.print("\"node_id\":");
+    Serial.print(d.node_id);
+
+    Serial.print(",\"timestamp_ms\":");
+    Serial.print(d.timestamp_ms);
+
+    // ENVIRONMENT
+
+    Serial.print(",\"temperature\":");
+    Serial.print(d.temperature, 2);
+
+    Serial.print(",\"humidity\":");
+    Serial.print(d.humidity, 2);
+
+    Serial.print(",\"pressure\":");
+    Serial.print(d.pressure, 2);
+
+    Serial.print(",\"altitude\":");
+    Serial.print(d.altitude, 2);
+
+    // ADXL345
+
+    Serial.print(",\"ax\":");
+    Serial.print(d.ax, 3);
+
+    Serial.print(",\"ay\":");
+    Serial.print(d.ay, 3);
+
+    Serial.print(",\"az\":");
+    Serial.print(d.az, 3);
+
+    Serial.print(",\"tilt_angle\":");
+    Serial.print(d.tilt_angle, 2);
+
+    Serial.print(",\"acceleration_magnitude\":");
+    Serial.print(d.acceleration_magnitude, 3);
+
+    // OTHER SENSORS
+
+    Serial.print(",\"vibration\":");
+    Serial.print(d.vibration);
+
+    Serial.print(",\"sound\":");
+    Serial.print(d.sound);
+
+    Serial.print(",\"soil\":");
+    Serial.print(d.soil, 2);
+
+    // GPS
+
+    Serial.print(",\"latitude\":");
+    Serial.print(d.latitude, 6);
+
+    Serial.print(",\"longitude\":");
+    Serial.print(d.longitude, 6);
+
+    Serial.print(",\"satellites\":");
+    Serial.print(d.satellites);
+
+    // CLASSIFICATION
+
+    Serial.print(",\"classification\":\"");
+    Serial.print(d.classification);
+    Serial.print("\"");
+
+    // ANOMALIES
+
+    Serial.print(",\"tilt_anomaly\":");
+    Serial.print(d.tilt_anomaly);
+
+    Serial.print(",\"vibration_anomaly\":");
+    Serial.print(d.vibration_anomaly);
+
+    Serial.print(",\"sound_anomaly\":");
+    Serial.print(d.sound_anomaly);
+
+    Serial.print(",\"temperature_anomaly\":");
+    Serial.print(d.temperature_anomaly);
+
+    Serial.print(",\"acceleration_anomaly\":");
+    Serial.print(d.acceleration_anomaly);
+
+    // RADIO METRICS
+
+    Serial.print(",\"rssi\":");
+    Serial.print(LoRa.packetRssi());
+
+    Serial.print(",\"snr\":");
+    Serial.print(LoRa.packetSnr());
+
+    Serial.println("}");
+}
+
+// ======================================================
+// SETUP
+// ======================================================
+
+void setup() {
+
+    Serial.begin(115200);
+
+    delay(1000);
+
+    SPI.begin();
+
+    LoRa.setPins(SS, RST, DIO0);
+
+    if (!LoRa.begin(433E6)) {
+
+        Serial.println("LORA_INIT_FAILED");
+
+        while (1) {
+            delay(1000);
+        }
+    }
+
+    // Same configuration as ESP32 TX
+
+    LoRa.setSpreadingFactor(7);
+
+    LoRa.setSignalBandwidth(125E3);
+
+    LoRa.setCodingRate4(5);
+
+    LoRa.enableCrc();
+
+    Serial.println("LORA_RECEIVER_READY");
+}
+
+// ======================================================
+// LOOP
+// ======================================================
+
+void loop() {
+
+    int packetSize = LoRa.parsePacket();
+
+    if (packetSize == 0) {
+        return;
+    }
+
+    if (packetSize != sizeof(Node1Telemetry)) {
+
+        while (LoRa.available()) {
+            LoRa.read();
+        }
+
+        return;
+    }
+
+    Node1Telemetry receivedData = {};
+
+    size_t bytesRead = LoRa.readBytes(
+        (uint8_t*)&receivedData,
+        sizeof(Node1Telemetry)
+    );
+
+    if (bytesRead != sizeof(Node1Telemetry)) {
+        return;
+    }
+
+    if (receivedData.node_id != 1) {
+        return;
+    }
+
+    receivedData.classification[11] = '\0';
+
+    // One JSON object per packet
+
+    printJSON(receivedData);
+}

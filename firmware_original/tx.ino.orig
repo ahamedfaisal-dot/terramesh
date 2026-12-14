@@ -1,0 +1,924 @@
+
+/*
+============================================================
+                 TERRA-MESH
+          ESP32 NODE 1 - LORA TRANSMITTER
+
+  Hardware:
+  1. ESP32 Dev Module
+  2. SX1278 LoRa 433 MHz
+  3. ADXL345 Accelerometer
+  4. BMP180 Pressure Sensor
+  5. DHT11 Temperature & Humidity
+  6. SW-420 Vibration Sensor
+  7. Sound Sensor
+  8. Soil Moisture Sensor
+
+  Communication:
+  ESP32 -> SX1278 -> 433 MHz -> ESP8266 Receiver
+
+  FreeRTOS:
+  Core 1: Sensor Sampling Task
+  Core 0: LoRa Transmission Task
+
+============================================================
+*/
+
+#include <Arduino.h>
+#include <SPI.h>
+#include <LoRa.h>
+#include <Wire.h>
+
+#include <Adafruit_Sensor.h>
+#include <Adafruit_ADXL345_U.h>
+#include <Adafruit_BMP085.h>
+#include <DHT.h>
+
+#include <math.h>
+#include <string.h>
+
+// ============================================================
+// 1. LORA CONFIGURATION
+// ============================================================
+
+#define LORA_SS       5
+#define LORA_RST      14
+#define LORA_DIO0     26
+
+#define LORA_SCK      18
+#define LORA_MISO     19
+#define LORA_MOSI     23
+
+#define LORA_FREQUENCY 433E6
+
+// ============================================================
+// 2. SENSOR PIN CONFIGURATION
+// ============================================================
+
+#define I2C_SDA       21
+#define I2C_SCL       22
+
+#define DHT_PIN       4
+#define DHT_TYPE      DHT11
+
+#define SW420_PIN     27
+#define SOUND_PIN     34
+#define SOIL_PIN      35
+
+// ============================================================
+// 3. TIMING CONFIGURATION
+// ============================================================
+
+#define SENSOR_INTERVAL_MS  100
+#define LORA_INTERVAL_MS    500
+
+// ============================================================
+// 4. ANOMALY THRESHOLDS
+// ============================================================
+
+#define TILT_THRESHOLD       15.0
+
+#define SOUND_THRESHOLD      2500
+
+#define TEMP_MIN             0.0
+#define TEMP_MAX             50.0
+
+#define ACCEL_MIN            7.5
+#define ACCEL_MAX            12.5
+
+// ============================================================
+// 5. SENSOR OBJECTS
+// ============================================================
+
+Adafruit_ADXL345_Unified accel =
+    Adafruit_ADXL345_Unified(12345);
+
+Adafruit_BMP085 bmp;
+
+DHT dht(DHT_PIN, DHT_TYPE);
+
+// Sensor availability
+
+bool bmpAvailable = false;
+
+// ============================================================
+// 6. TELEMETRY STRUCTURE
+// MUST MATCH ESP8266 RECEIVER EXACTLY
+// ============================================================
+
+struct __attribute__((packed)) Node1Telemetry {
+
+    int32_t node_id;
+
+    uint32_t timestamp_ms;
+
+    // DHT11 + BMP180
+
+    float temperature;
+    float humidity;
+    float pressure;
+    float altitude;
+
+    // ADXL345
+
+    float ax;
+    float ay;
+    float az;
+
+    // Other sensors
+
+    int32_t vibration;
+    int32_t sound;
+
+    float soil;
+
+    // GPS placeholders (no GPS module connected)
+
+    float latitude;
+    float longitude;
+
+    int32_t satellites;
+
+    // Calculated parameters
+
+    float tilt_angle;
+    float acceleration_magnitude;
+
+    // Classification
+
+    char classification[12];
+
+    // Anomaly flags
+
+    int32_t tilt_anomaly;
+    int32_t vibration_anomaly;
+    int32_t sound_anomaly;
+    int32_t temperature_anomaly;
+    int32_t acceleration_anomaly;
+};
+
+static_assert(sizeof(Node1Telemetry) == 100,
+              "Telemetry packet must be 100 bytes");
+
+// ============================================================
+// 7. GLOBAL VARIABLES
+// ============================================================
+
+QueueHandle_t sensorQueue = NULL;
+
+unsigned long bootTime = 0;
+
+float lastTemperature = 25.0;
+float lastHumidity = 50.0;
+
+float lastPressure = 101325.0;
+float lastAltitude = 0.0;
+
+float lastSoil = 0.0;
+
+// ============================================================
+// 8. SENSOR CLASSIFICATION
+// ============================================================
+
+void classifyReading(
+
+    float ax,
+    float ay,
+    float az,
+
+    int vibration,
+    int sound,
+
+    float temperature,
+
+    float &tiltAngle,
+    float &accelerationMagnitude,
+
+    bool &tiltAnomaly,
+    bool &vibrationAnomaly,
+    bool &soundAnomaly,
+    bool &temperatureAnomaly,
+    bool &accelerationAnomaly,
+
+    char *classification
+
+) {
+
+    // Acceleration magnitude
+
+    accelerationMagnitude = sqrtf(
+        ax * ax +
+        ay * ay +
+        az * az
+    );
+
+    // Tilt calculation
+
+    float horizontalAcceleration = sqrtf(
+        ax * ax +
+        ay * ay
+    );
+
+    tiltAngle = atan2f(
+        horizontalAcceleration,
+        fabsf(az)
+    ) * 180.0f / PI;
+
+    // Individual anomaly detection
+
+    tiltAnomaly =
+        (tiltAngle > TILT_THRESHOLD);
+
+    vibrationAnomaly =
+        (vibration == 1);
+
+    soundAnomaly =
+        (sound > SOUND_THRESHOLD);
+
+    temperatureAnomaly =
+        (temperature < TEMP_MIN ||
+         temperature > TEMP_MAX);
+
+    accelerationAnomaly =
+        (accelerationMagnitude < ACCEL_MIN ||
+         accelerationMagnitude > ACCEL_MAX);
+
+    // Overall classification
+
+    if (
+        tiltAnomaly ||
+        vibrationAnomaly ||
+        soundAnomaly ||
+        temperatureAnomaly ||
+        accelerationAnomaly
+    ) {
+
+        strcpy(classification, "abnormal");
+
+    } else {
+
+        strcpy(classification, "normal");
+
+    }
+}
+
+// ============================================================
+// 9. SENSOR SAMPLING TASK - CORE 1
+// ============================================================
+
+void SensorSamplingTask(void *pvParameters) {
+
+    TickType_t lastWakeTime = xTaskGetTickCount();
+
+    const TickType_t sampleFrequency =
+        pdMS_TO_TICKS(SENSOR_INTERVAL_MS);
+
+    unsigned long lastEnvironmentalRead = 0;
+
+    Serial.println("[TASK] Sensor sampling started");
+
+    for (;;) {
+
+        vTaskDelayUntil(
+            &lastWakeTime,
+            sampleFrequency
+        );
+
+        unsigned long now = millis();
+
+        // ----------------------------------------------------
+        // A. ADXL345 ACCELEROMETER
+        // ----------------------------------------------------
+
+        sensors_event_t event;
+
+        accel.getEvent(&event);
+
+        float ax = event.acceleration.x;
+        float ay = event.acceleration.y;
+        float az = event.acceleration.z;
+
+        // ----------------------------------------------------
+        // B. SW-420 VIBRATION SENSOR
+        // ----------------------------------------------------
+
+        int vibration = digitalRead(SW420_PIN);
+
+        // NOTE:
+        // Some SW-420 modules are active LOW.
+        // If your module triggers LOW, change to:
+        // int vibration = !digitalRead(SW420_PIN);
+
+        // ----------------------------------------------------
+        // C. SOUND SENSOR
+        // ----------------------------------------------------
+
+        int sound = analogRead(SOUND_PIN);
+
+        // ----------------------------------------------------
+        // D. SOIL MOISTURE SENSOR
+        // ----------------------------------------------------
+
+        lastSoil = (float)analogRead(SOIL_PIN);
+
+        // ----------------------------------------------------
+        // E. DHT11 + BMP180
+        // Read environmental sensors every 1 second
+        // ----------------------------------------------------
+
+        if (
+            now - lastEnvironmentalRead >= 1000
+        ) {
+
+            lastEnvironmentalRead = now;
+
+            // DHT11
+
+            float temperature =
+                dht.readTemperature();
+
+            float humidity =
+                dht.readHumidity();
+
+            if (!isnan(temperature)) {
+                lastTemperature = temperature;
+            }
+
+            if (!isnan(humidity)) {
+                lastHumidity = humidity;
+            }
+
+            // BMP180
+
+            if (bmpAvailable) {
+
+                lastPressure =
+                    (float)bmp.readPressure();
+
+                lastAltitude =
+                    bmp.readAltitude(101325.0f);
+
+            }
+        }
+
+        // ----------------------------------------------------
+        // F. ANOMALY CLASSIFICATION
+        // ----------------------------------------------------
+
+        float tiltAngle = 0;
+
+        float accelerationMagnitude = 0;
+
+        bool tiltAnomaly = false;
+        bool vibrationAnomaly = false;
+        bool soundAnomaly = false;
+        bool temperatureAnomaly = false;
+        bool accelerationAnomaly = false;
+
+        char classification[12] = {0};
+
+        classifyReading(
+
+            ax, ay, az,
+
+            vibration,
+            sound,
+
+            lastTemperature,
+
+            tiltAngle,
+            accelerationMagnitude,
+
+            tiltAnomaly,
+            vibrationAnomaly,
+            soundAnomaly,
+            temperatureAnomaly,
+            accelerationAnomaly,
+
+            classification
+
+        );
+
+        // ----------------------------------------------------
+        // G. BUILD TELEMETRY
+        // ----------------------------------------------------
+
+        Node1Telemetry reading = {};
+
+        reading.node_id = 1;
+
+        reading.timestamp_ms =
+            now - bootTime;
+
+        // Environmental data
+
+        reading.temperature =
+            lastTemperature;
+
+        reading.humidity =
+            lastHumidity;
+
+        reading.pressure =
+            lastPressure;
+
+        reading.altitude =
+            lastAltitude;
+
+        // ADXL345 data
+
+        reading.ax = ax;
+        reading.ay = ay;
+        reading.az = az;
+
+        // Other sensors
+
+        reading.vibration = vibration;
+
+        reading.sound = sound;
+
+        reading.soil = lastSoil;
+
+        // No GPS hardware connected:
+        // Zero means unavailable, not an actual location.
+
+        reading.latitude = 0.0f;
+        reading.longitude = 0.0f;
+        reading.satellites = 0;
+
+        // Calculated values
+
+        reading.tilt_angle = tiltAngle;
+
+        reading.acceleration_magnitude =
+            accelerationMagnitude;
+
+        // Classification
+
+        strncpy(
+            reading.classification,
+            classification,
+            sizeof(reading.classification) - 1
+        );
+
+        // Anomaly flags
+
+        reading.tilt_anomaly =
+            tiltAnomaly ? 1 : 0;
+
+        reading.vibration_anomaly =
+            vibrationAnomaly ? 1 : 0;
+
+        reading.sound_anomaly =
+            soundAnomaly ? 1 : 0;
+
+        reading.temperature_anomaly =
+            temperatureAnomaly ? 1 : 0;
+
+        reading.acceleration_anomaly =
+            accelerationAnomaly ? 1 : 0;
+
+        // ----------------------------------------------------
+        // H. UPDATE QUEUE
+        // Queue length = 1, retain latest reading
+        // ----------------------------------------------------
+
+        xQueueOverwrite(
+            sensorQueue,
+            &reading
+        );
+    }
+}
+
+// ============================================================
+// 10. LORA TRANSMISSION TASK - CORE 0
+// ============================================================
+
+void LoRaTransmissionTask(void *pvParameters) {
+
+    Node1Telemetry latestReading = {};
+
+    unsigned long lastTransmission = 0;
+
+    bool haveReading = false;
+
+    Serial.println("[TASK] LoRa transmission started");
+
+    for (;;) {
+
+        // ----------------------------------------------------
+        // A. GET LATEST SENSOR READING
+        // ----------------------------------------------------
+
+        if (
+            xQueueReceive(
+                sensorQueue,
+                &latestReading,
+                0
+            ) == pdPASS
+        ) {
+
+            haveReading = true;
+        }
+
+        // ----------------------------------------------------
+        // B. TRANSMIT EVERY 500 MS
+        // ----------------------------------------------------
+
+        unsigned long now = millis();
+
+        if (
+            haveReading &&
+            now - lastTransmission >= LORA_INTERVAL_MS
+        ) {
+
+            lastTransmission = now;
+
+            // Start packet
+
+            LoRa.beginPacket();
+
+            // Send complete binary structure
+
+            size_t bytesWritten = LoRa.write(
+                (uint8_t *)&latestReading,
+                sizeof(Node1Telemetry)
+            );
+
+            // Finish transmission
+
+            int result = LoRa.endPacket();
+
+            // ------------------------------------------------
+            // C. SERIAL MONITOR OUTPUT
+            // ------------------------------------------------
+
+            if (
+                result == 1 &&
+                bytesWritten == sizeof(Node1Telemetry)
+            ) {
+
+                Serial.println("\n========== LORA TX ==========");
+
+                Serial.print("Node ID: ");
+                Serial.println(latestReading.node_id);
+
+                Serial.print("Timestamp: ");
+                Serial.println(latestReading.timestamp_ms);
+
+                // ADXL345
+
+                Serial.println("\n--- ADXL345 ---");
+
+                Serial.print("AX: ");
+                Serial.print(latestReading.ax, 3);
+                Serial.println(" m/s2");
+
+                Serial.print("AY: ");
+                Serial.print(latestReading.ay, 3);
+                Serial.println(" m/s2");
+
+                Serial.print("AZ: ");
+                Serial.print(latestReading.az, 3);
+                Serial.println(" m/s2");
+
+                Serial.print("Tilt Angle: ");
+                Serial.println(latestReading.tilt_angle, 2);
+
+                Serial.print("Acceleration Magnitude: ");
+                Serial.println(
+                    latestReading.acceleration_magnitude, 3
+                );
+
+                // DHT11 + BMP180
+
+                Serial.println("\n--- ENVIRONMENT ---");
+
+                Serial.print("Temperature: ");
+                Serial.println(latestReading.temperature);
+
+                Serial.print("Humidity: ");
+                Serial.println(latestReading.humidity);
+
+                Serial.print("Pressure: ");
+                Serial.println(latestReading.pressure);
+
+                Serial.print("Altitude: ");
+                Serial.println(latestReading.altitude);
+
+                // Other sensors
+
+                Serial.println("\n--- OTHER SENSORS ---");
+
+                Serial.print("Vibration: ");
+                Serial.println(latestReading.vibration);
+
+                Serial.print("Sound: ");
+                Serial.println(latestReading.sound);
+
+                Serial.print("Soil: ");
+                Serial.println(latestReading.soil);
+
+                // Classification
+
+                Serial.println("\n--- CLASSIFICATION ---");
+
+                Serial.print("Status: ");
+                Serial.println(latestReading.classification);
+
+                Serial.print("Tilt Anomaly: ");
+                Serial.println(latestReading.tilt_anomaly);
+
+                Serial.print("Vibration Anomaly: ");
+                Serial.println(latestReading.vibration_anomaly);
+
+                Serial.print("Sound Anomaly: ");
+                Serial.println(latestReading.sound_anomaly);
+
+                Serial.print("Temperature Anomaly: ");
+                Serial.println(latestReading.temperature_anomaly);
+
+                Serial.print("Acceleration Anomaly: ");
+                Serial.println(latestReading.acceleration_anomaly);
+
+                // Packet information
+
+                Serial.println("\n--- TRANSMISSION ---");
+
+                Serial.print("Packet Size: ");
+                Serial.print(bytesWritten);
+                Serial.println(" bytes");
+
+                Serial.println("Transmission successful");
+
+                Serial.println("=============================");
+            }
+
+            else {
+
+                Serial.println("[LORA TX] Transmission failed");
+
+            }
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
+
+// ============================================================
+// 11. SETUP
+// ============================================================
+
+void setup() {
+
+    Serial.begin(115200);
+
+    delay(1000);
+
+    Serial.println("\n======================================");
+    Serial.println("          TERRA-MESH NODE 1");
+    Serial.println("       ESP32 LORA TRANSMITTER");
+    Serial.println("======================================");
+
+    // --------------------------------------------------------
+    // A. GPIO INITIALIZATION
+    // --------------------------------------------------------
+
+    pinMode(SW420_PIN, INPUT);
+
+    pinMode(SOUND_PIN, INPUT);
+
+    pinMode(SOIL_PIN, INPUT);
+
+    analogReadResolution(12);
+
+    analogSetPinAttenuation(
+        SOUND_PIN,
+        ADC_11db
+    );
+
+    analogSetPinAttenuation(
+        SOIL_PIN,
+        ADC_11db
+    );
+
+    // --------------------------------------------------------
+    // B. I2C INITIALIZATION
+    // --------------------------------------------------------
+
+    Wire.begin(I2C_SDA, I2C_SCL);
+
+    Serial.println("[I2C] Initialized");
+
+    // --------------------------------------------------------
+    // C. ADXL345 INITIALIZATION
+    // --------------------------------------------------------
+
+    if (!accel.begin()) {
+
+        Serial.println("[ERROR] ADXL345 not detected!");
+
+        while (1) {
+            delay(1000);
+        }
+    }
+
+    accel.setRange(ADXL345_RANGE_2_G);
+
+    Serial.println("[SENSOR] ADXL345 initialized");
+
+    // --------------------------------------------------------
+    // D. BMP180 INITIALIZATION
+    // --------------------------------------------------------
+
+    if (bmp.begin()) {
+
+        bmpAvailable = true;
+
+        Serial.println("[SENSOR] BMP180 initialized");
+
+    } else {
+
+        bmpAvailable = false;
+
+        Serial.println("[WARNING] BMP180 not detected");
+
+    }
+
+    // --------------------------------------------------------
+    // E. DHT11 INITIALIZATION
+    // --------------------------------------------------------
+
+    dht.begin();
+
+    Serial.println("[SENSOR] DHT11 initialized");
+
+    // --------------------------------------------------------
+    // F. OTHER SENSORS
+    // --------------------------------------------------------
+
+    Serial.println("[SENSOR] SW-420 initialized");
+
+    Serial.println("[SENSOR] Sound sensor initialized");
+
+    Serial.println("[SENSOR] Soil sensor initialized");
+
+    // --------------------------------------------------------
+    // G. SPI INITIALIZATION
+    // --------------------------------------------------------
+
+    SPI.begin(
+        LORA_SCK,
+        LORA_MISO,
+        LORA_MOSI,
+        LORA_SS
+    );
+
+    Serial.println("[SPI] Initialized");
+
+    // --------------------------------------------------------
+    // H. LORA INITIALIZATION
+    // --------------------------------------------------------
+
+    LoRa.setPins(
+        LORA_SS,
+        LORA_RST,
+        LORA_DIO0
+    );
+
+    if (!LoRa.begin(LORA_FREQUENCY)) {
+
+        Serial.println("[ERROR] SX1278 initialization failed!");
+
+        while (1) {
+            delay(1000);
+        }
+    }
+
+    // Must match ESP8266 receiver
+
+    LoRa.setSpreadingFactor(7);
+
+    LoRa.setSignalBandwidth(125E3);
+
+    LoRa.setCodingRate4(5);
+
+    LoRa.enableCrc();
+
+    LoRa.setTxPower(17);
+
+    Serial.println("[LORA] SX1278 initialized");
+
+    Serial.println("[LORA] Frequency: 433 MHz");
+
+    Serial.println("[LORA] Spreading Factor: 7");
+
+    Serial.println("[LORA] Bandwidth: 125 kHz");
+
+    Serial.println("[LORA] Coding Rate: 4/5");
+
+    Serial.println("[LORA] CRC enabled");
+
+    // --------------------------------------------------------
+    // I. QUEUE INITIALIZATION
+    // --------------------------------------------------------
+
+    sensorQueue = xQueueCreate(
+        1,
+        sizeof(Node1Telemetry)
+    );
+
+    if (sensorQueue == NULL) {
+
+        Serial.println("[ERROR] Queue creation failed!");
+
+        while (1) {
+            delay(1000);
+        }
+    }
+
+    Serial.println("[FREERTOS] Sensor queue created");
+
+    // --------------------------------------------------------
+    // J. START TIME
+    // --------------------------------------------------------
+
+    bootTime = millis();
+
+    // --------------------------------------------------------
+    // K. FREERTOS TASK CREATION
+    // --------------------------------------------------------
+
+    BaseType_t sensorResult = xTaskCreatePinnedToCore(
+
+        SensorSamplingTask,
+
+        "SensorTask",
+
+        8192,
+
+        NULL,
+
+        2,
+
+        NULL,
+
+        1
+    );
+
+    BaseType_t loraResult = xTaskCreatePinnedToCore(
+
+        LoRaTransmissionTask,
+
+        "LoRaTask",
+
+        8192,
+
+        NULL,
+
+        2,
+
+        NULL,
+
+        0
+    );
+
+    if (
+        sensorResult != pdPASS ||
+        loraResult != pdPASS
+    ) {
+
+        Serial.println("[ERROR] FreeRTOS task creation failed!");
+
+        while (1) {
+            delay(1000);
+        }
+    }
+
+    // --------------------------------------------------------
+    // SYSTEM READY
+    // --------------------------------------------------------
+
+    Serial.println("\n======================================");
+
+    Serial.println("[SYSTEM] TERRA-MESH NODE 1 READY");
+
+    Serial.println("[SYSTEM] Sensor Sampling: 100 ms");
+
+    Serial.println("[SYSTEM] LoRa Transmission: 500 ms");
+
+    Serial.println("[SYSTEM] Packet Size: 100 bytes");
+
+    Serial.println("[SYSTEM] Receiver: ESP8266 NodeMCU");
+
+    Serial.println("======================================");
+}
+
+// ============================================================
+// 12. LOOP
+// ============================================================
+
+void loop() {
+
+    vTaskDelay(pdMS_TO_TICKS(1000));
+
+}
